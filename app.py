@@ -1,0 +1,174 @@
+import streamlit as st
+import pandas as pd
+from io import StringIO
+
+st.set_page_config(page_title="ArbHunter NG", page_icon="📊", layout="wide")
+
+REQUIRED = ["sport", "event", "market", "selection", "bookmaker", "odds"]
+SAMPLE = pd.DataFrame([
+    ["Basketball", "Lagos City vs Abuja Hoopers", "Match Winner", "Lagos City", "Bookmaker A", 2.20],
+    ["Basketball", "Lagos City vs Abuja Hoopers", "Match Winner", "Abuja Hoopers", "Bookmaker B", 2.15],
+    ["Football", "Example FC vs Sample United", "1X2", "Example FC", "Bookmaker A", 2.30],
+    ["Football", "Example FC vs Sample United", "1X2", "Draw", "Bookmaker B", 3.60],
+    ["Football", "Example FC vs Sample United", "1X2", "Sample United", "Bookmaker C", 3.80],
+], columns=REQUIRED)
+
+def scan_arbitrage(df, bankroll):
+    results = []
+    if df.empty:
+        return results
+
+    data = df.copy()
+    data["odds"] = pd.to_numeric(data["odds"], errors="coerce")
+    data = data.dropna(subset=["odds"])
+    data = data[data["odds"] > 1.0]
+
+    keys = ["sport", "event", "market"]
+    for key, group in data.groupby(keys, dropna=False):
+        # Best price for each outcome. A market is only evaluated from the
+        # selections supplied in the feed/file; completeness cannot be inferred.
+        best = group.loc[group.groupby("selection")["odds"].idxmax()]
+        if best["selection"].nunique() < 2:
+            continue
+        inv_sum = (1 / best["odds"]).sum()
+        if inv_sum >= 1:
+            continue
+
+        guaranteed_return = bankroll / inv_sum
+        legs = []
+        for _, row in best.iterrows():
+            stake = bankroll * (1 / row["odds"]) / inv_sum
+            legs.append({
+                "Selection": row["selection"],
+                "Bookmaker": row["bookmaker"],
+                "Odds": float(row["odds"]),
+                "Stake": round(float(stake), 2),
+                "Return if wins": round(float(stake * row["odds"]), 2),
+            })
+
+        results.append({
+            "Sport": key[0],
+            "Event": key[1],
+            "Market": key[2],
+            "Selections detected": int(best["selection"].nunique()),
+            "Arbitrage index": inv_sum,
+            "Theoretical ROI %": (1 / inv_sum - 1) * 100,
+            "Theoretical profit": guaranteed_return - bankroll,
+            "legs": legs,
+        })
+    return sorted(results, key=lambda x: x["Theoretical ROI %"], reverse=True)
+
+st.title("📊 ArbHunter NG")
+st.caption("Multi-sport odds comparison and arbitrage research prototype • Nigeria-focused bookmaker labels")
+
+st.warning(
+    "Research/simulation only. This prototype does not connect to bookmaker accounts, place bets, "
+    "or verify whether a market is complete or legally available to you."
+)
+
+with st.sidebar:
+    st.header("Settings")
+    bankroll = st.number_input("Hypothetical total stake", min_value=1.0, value=10000.0, step=100.0)
+    st.caption("Use a hypothetical amount while testing. No money is handled by this app.")
+    st.markdown("---")
+    st.write("**Supported sport labels:** football, basketball, tennis, and any other sport supplied in your data.")
+
+st.subheader("1. Add or import odds")
+st.write(
+    "Upload a CSV from a data provider you are authorised to use, or edit the demo rows below. "
+    "Each outcome must refer to the same event and exactly the same market/settlement rules."
+)
+
+template = pd.DataFrame(columns=REQUIRED)
+st.download_button(
+    "Download CSV template",
+    template.to_csv(index=False).encode("utf-8"),
+    file_name="arbhunter_odds_template.csv",
+    mime="text/csv",
+)
+
+uploaded = st.file_uploader("Upload odds CSV", type=["csv"])
+if uploaded:
+    try:
+        df = pd.read_csv(uploaded)
+        missing = [c for c in REQUIRED if c not in df.columns]
+        if missing:
+            st.error("CSV is missing required columns: " + ", ".join(missing))
+            df = SAMPLE.copy()
+        else:
+            df = df[REQUIRED].copy()
+    except Exception as exc:
+        st.error(f"Could not read CSV: {exc}")
+        df = SAMPLE.copy()
+else:
+    df = SAMPLE.copy()
+
+edited = st.data_editor(
+    df,
+    num_rows="dynamic",
+    use_container_width=True,
+    column_config={
+        "odds": st.column_config.NumberColumn("Decimal odds", min_value=1.01, step=0.01, format="%.2f")
+    },
+    key="odds_editor",
+)
+
+st.subheader("2. Scan")
+if st.button("Find potential arbitrage", type="primary"):
+    missing = [c for c in REQUIRED if c not in edited.columns]
+    if missing:
+        st.error("Missing columns: " + ", ".join(missing))
+    elif edited.empty:
+        st.info("Add odds first.")
+    else:
+        cleaned = edited.copy()
+        for col in ["sport", "event", "market", "selection", "bookmaker"]:
+            cleaned[col] = cleaned[col].fillna("").astype(str).str.strip()
+        cleaned["odds"] = pd.to_numeric(cleaned["odds"], errors="coerce")
+        cleaned = cleaned[
+            (cleaned["sport"] != "") & (cleaned["event"] != "") &
+            (cleaned["market"] != "") & (cleaned["selection"] != "") &
+            (cleaned["bookmaker"] != "") & cleaned["odds"].notna()
+        ]
+        opportunities = scan_arbitrage(cleaned, bankroll)
+        if not opportunities:
+            st.info("No arbitrage found in the supplied rows. This does not prove that no opportunity exists elsewhere.")
+        else:
+            st.success(f"Found {len(opportunities)} potential mathematical arbitrage opportunity/ies in the supplied data.")
+            summary = pd.DataFrame([{
+                "Sport": x["Sport"],
+                "Event": x["Event"],
+                "Market": x["Market"],
+                "Selections": x["Selections detected"],
+                "Arb index": round(x["Arbitrage index"], 5),
+                "Theoretical ROI": f'{x["Theoretical ROI %"]:.2f}%',
+                "Theoretical profit": round(x["Theoretical profit"], 2),
+            } for x in opportunities])
+            st.dataframe(summary, use_container_width=True, hide_index=True)
+
+            for i, opp in enumerate(opportunities, start=1):
+                with st.expander(f'{i}. {opp["Sport"]}: {opp["Event"]} — {opp["Theoretical ROI %"]:.2f}% theoretical ROI'):
+                    st.write(f'Market: **{opp["Market"]}**')
+                    st.dataframe(pd.DataFrame(opp["legs"]), use_container_width=True, hide_index=True)
+                    st.caption(
+                        "The calculation assumes all listed outcomes are exhaustive and mutually exclusive, "
+                        "all prices remain available, all stakes are accepted, and all bookmakers settle the "
+                        "market identically. Verify these assumptions independently."
+                    )
+
+st.markdown("---")
+st.subheader("How the scanner works")
+st.markdown(
+    """
+    - Groups prices by sport, event, and market.
+    - Finds the highest supplied odds for each selection.
+    - Calculates `sum(1 / odds)` across the selections.
+    - Flags a mathematical arbitrage only when that sum is below 1.
+    - Allocates a hypothetical stake so each outcome has approximately the same return.
+    """
+)
+st.error(
+    "Important limitation: the app cannot know whether you supplied every possible outcome. "
+    "For example, a football 1X2 market needs Home, Draw, and Away. Missing an outcome can create a false signal."
+)
+st.caption("Version 0.1 • No scraping, account login, geolocation bypass, or automated betting.")
