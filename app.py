@@ -220,7 +220,7 @@ def show_opportunities(opportunities):
 with st.sidebar:
     st.markdown("## ⚡ ArbHunter NG")
     st.caption("ODDS INTELLIGENCE TERMINAL")
-    page = st.radio("WORKSPACE", ["Dashboard", "Moneyline", "Over / Under", "Spread / Handicap"], label_visibility="collapsed")
+    page = st.radio("WORKSPACE", ["Dashboard", "Search All Sports", "Moneyline", "Over / Under", "Spread / Handicap"], label_visibility="collapsed")
     st.markdown("---")
     bankroll = st.number_input("Hypothetical bankroll", min_value=1.0, value=10000.0, step=500.0)
     st.caption("Simulation only. No bets are placed.")
@@ -268,6 +268,114 @@ if page == "Dashboard":
         st.dataframe(leagues[show_cols], use_container_width=True, hide_index=True)
     else:
         st.info("Connect a valid Dino API key in Streamlit Secrets to load competitions.")
+
+
+elif page == "Search All Sports":
+    st.subheader("Search All Sports")
+    st.caption("Scan multiple sports and competitions in one run to look for matching prices and mathematical arbitrage.")
+    if leagues.empty:
+        st.warning("No competitions are available. Check the API connection and try again.")
+    else:
+        try:
+            available_books = get_books()
+            nigeria_books = [b for b in available_books if str(b.get("key", "")).endswith("_ng") or " nigeria" in str(b.get("name", "")).lower() or str(b.get("name", "")).lower().endswith(" ng")]
+            international_books = [b for b in available_books if any(r in (b.get("regions") or []) for r in ["eu", "uk", "au", "ca", "us", "se", "fr", "fi"]) and not any(r in (b.get("regions") or []) for r in ["africa", "asia", "us_ex"])]
+            nigeria_keys = sorted({b["key"] for b in nigeria_books if b.get("key")})
+            international_keys = sorted({b["key"] for b in international_books if b.get("key")})
+            source_mode = st.selectbox(
+                "Bookmaker coverage",
+                ["Nigeria only", "Nigeria + international", "International only"],
+                key="all_sports_book_coverage",
+                help="This classifies data feeds, not customer eligibility or legal availability."
+            )
+            if source_mode == "Nigeria only":
+                selected_books = nigeria_keys
+            elif source_mode == "International only":
+                selected_books = international_keys
+            else:
+                selected_books = sorted(set(nigeria_keys + international_keys))
+        except Exception as exc:
+            selected_books = []
+            st.error(f"Could not load bookmaker coverage: {exc}")
+
+        sport_values = sorted(leagues["sport"].dropna().astype(str).unique().tolist()) if "sport" in leagues else []
+        scope = st.selectbox("Sports to search", ["All sports"] + sport_values, key="all_sports_scope")
+        candidates = leagues.copy() if scope == "All sports" else leagues[leagues["sport"].astype(str) == scope].copy()
+        candidates = candidates.dropna(subset=["league"]).drop_duplicates(subset=["league"])
+        candidates = candidates.reset_index(drop=True)
+
+        market_choice = st.selectbox(
+            "Market",
+            ["Moneyline (including 1X2)", "Over / Under", "Spread / Handicap"],
+            key="all_sports_market"
+        )
+        market_map = {
+            "Moneyline (including 1X2)": ("moneyline,moneyline_3way", ["moneyline", "moneyline_3way"]),
+            "Over / Under": ("total", ["total"]),
+            "Spread / Handicap": ("spread", ["spread"]),
+        }
+        market_key, requested_keys = market_map[market_choice]
+        max_count = max(1, len(candidates))
+        scan_count = st.slider(
+            "Maximum competitions to scan",
+            min_value=1,
+            max_value=max_count,
+            value=min(max_count, 25),
+            key="all_sports_scan_count",
+            help="Each competition uses an odds API request. Increase this to scan more competitions, but it can use more of your free monthly credits."
+        )
+        st.caption(f"{len(candidates)} competitions available in this selection · {scan_count} will be scanned · approximately {scan_count} odds requests.")
+        if not selected_books:
+            st.warning("No bookmaker feeds were returned for this coverage selection.")
+        elif st.button("Search all selected sports", type="primary", key="search_all_sports"):
+            rows_found = []
+            all_opportunities = []
+            failures = []
+            last_credits = None
+            progress = st.progress(0)
+            status = st.empty()
+            selected_competitions = candidates.head(scan_count)
+            for index, (_, league_row) in enumerate(selected_competitions.iterrows(), start=1):
+                league_code = str(league_row["league"])
+                league_name = str(league_row.get("name") or league_code)
+                sport_name = str(league_row.get("sport") or "Unknown")
+                status.write(f"Scanning {index}/{scan_count}: {sport_name} — {league_name}")
+                try:
+                    payload, last_credits = get_odds(league_code, market_key, ",".join(selected_books))
+                    for key in requested_keys:
+                        frame = to_odds_frame(payload, sport_name, key)
+                        if not frame.empty:
+                            frame.insert(1, "competition", league_name)
+                            rows_found.append(frame)
+                            if key == "moneyline":
+                                all_opportunities.extend(find_arbs(frame, bankroll, "moneyline"))
+                            elif key == "moneyline_3way":
+                                all_opportunities.extend(find_arbs(frame, bankroll, "moneyline_3way"))
+                            elif key == "total":
+                                all_opportunities.extend(find_arbs(frame, bankroll, "total"))
+                            elif key == "spread":
+                                all_opportunities.extend(find_arbs(frame, bankroll, "spread"))
+                except Exception as exc:
+                    failures.append(f"{league_name}: {exc}")
+                progress.progress(index / scan_count)
+
+            status.write("Search complete.")
+            if rows_found:
+                odds_all = pd.concat(rows_found, ignore_index=True)
+                st.success(f"Received {len(odds_all)} price rows across {odds_all['competition'].nunique()} competitions and {odds_all['bookmaker'].nunique()} bookmaker feeds.")
+                st.markdown("### Arbitrage results")
+                show_opportunities(sorted(all_opportunities, key=lambda x: x["roi"], reverse=True))
+                with st.expander("View all returned bookmaker prices"):
+                    st.dataframe(odds_all, use_container_width=True, hide_index=True)
+            else:
+                st.info("No compatible prices were returned for the selected competitions, market and bookmaker coverage.")
+            if failures:
+                with st.expander(f"API errors ({len(failures)})"):
+                    for failure in failures:
+                        st.write(failure)
+            if last_credits is not None:
+                st.caption(f"API requests remaining: {last_credits}")
+            st.caption("Results are theoretical snapshots. Verify the same event, market, period, line and settlement rules before drawing conclusions.")
 
 else:
     titles = {
