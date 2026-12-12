@@ -365,3 +365,175 @@ if st.button("Fetch Live NBA Odds", type="primary"):
 
             except Exception as error:
                 st.error(str(error))
+# ==========================================
+# PREMIER LEAGUE LIVE ODDS INTEGRATION
+# ==========================================
+
+@st.cache_data(ttl=60)
+def fetch_dino_epl(api_key):
+    url = "https://api.dino.markets/v2/odds"
+
+    params = {
+        "league": "epl",
+        "markets": "moneyline_3way",
+        "limit": "5"
+    }
+
+    full_url = url + "?" + urllib.parse.urlencode(params)
+
+    request = urllib.request.Request(
+        full_url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            return result
+
+    except urllib.error.HTTPError as error:
+        message = error.read().decode("utf-8")
+        raise Exception(f"API error {error.code}: {message}")
+
+
+def convert_epl_odds(data):
+    rows = []
+
+    for event in data.get("events", []):
+
+        participants = {
+            p["role"]: p["name"]
+            for p in event.get("participants", [])
+        }
+
+        home = participants.get("home", "Home")
+        away = participants.get("away", "Away")
+
+        event_name = f"{home} vs {away}"
+
+        for book in event.get("books", []):
+
+            for market in book.get("markets", []):
+
+                if market.get("key") != "moneyline_3way":
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused"):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                for outcome in market.get("outcomes", []):
+
+                    price = outcome.get("price")
+
+                    if price is None:
+                        continue
+
+                    rows.append({
+                        "sport": "Football",
+                        "event": event_name,
+                        "market": "EPL 1X2",
+                        "selection": outcome.get("name"),
+                        "bookmaker": book.get("name"),
+                        "odds": float(price)
+                    })
+
+    return pd.DataFrame(rows, columns=REQUIRED)
+
+
+st.markdown("---")
+
+st.header("⚽ Premier League Live Scanner")
+
+st.caption("Live English Premier League odds powered by Dino.markets.")
+
+if st.button("Fetch Live EPL Odds", type="primary"):
+
+    api_key = st.secrets.get("DINO_API_KEY", "")
+
+    if not api_key:
+        st.error("Dino API key missing.")
+
+    else:
+        with st.spinner("Fetching Premier League odds..."):
+
+            try:
+                api_data = fetch_dino_epl(api_key)
+
+                football_df = convert_epl_odds(api_data)
+
+                if football_df.empty:
+                    st.warning("No Premier League odds currently available.")
+
+                else:
+                    st.success(
+                        f"Retrieved {len(football_df)} bookmaker prices."
+                    )
+
+                    st.write("### Live Football Odds")
+
+                    st.dataframe(
+                        football_df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    football_opportunities = scan_arbitrage(
+                        football_df,
+                        bankroll
+                    )
+
+                    st.write("### Football Arbitrage Results")
+
+                    if not football_opportunities:
+                        st.info("No mathematical arbitrage detected.")
+
+                    else:
+                        st.success(
+                            f"Found {len(football_opportunities)} "
+                            "potential opportunities!"
+                        )
+
+                        for i, opportunity in enumerate(
+                            football_opportunities,
+                            start=1
+                        ):
+
+                            st.subheader(
+                                f"{i}. {opportunity['Event']}"
+                            )
+
+                            st.metric(
+                                "Theoretical ROI",
+                                f"{opportunity['Theoretical ROI %']:.2f}%"
+                            )
+
+                            st.metric(
+                                "Theoretical profit",
+                                f"{opportunity['Theoretical profit']:.2f}"
+                            )
+
+                            st.dataframe(
+                                pd.DataFrame(opportunity["legs"]),
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                    st.caption(
+                        f"Odds snapshot: {api_data.get('as_of', 'Unknown')}"
+                    )
+
+                    st.warning(
+                        "Research only. Verify all three outcomes, "
+                        "market rules, bookmaker eligibility and price availability."
+                    )
+
+            except Exception as error:
+                st.error(str(error))
