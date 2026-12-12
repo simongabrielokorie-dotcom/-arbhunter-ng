@@ -537,3 +537,264 @@ if st.button("Fetch Live EPL Odds", type="primary"):
 
             except Exception as error:
                 st.error(str(error))
+# ==========================================
+# EUROPEAN FOOTBALL LEAGUES
+# ==========================================
+
+EUROPEAN_LEAGUES = {
+    "La Liga": "spain_la_liga",
+    "Serie A": "italy_serie_a",
+    "Bundesliga": "germany_bundesliga",
+    "Ligue 1": "france_ligue_one",
+    "Champions League": "uefa_champs_league",
+}
+
+
+@st.cache_data(ttl=60)
+def fetch_european_football(api_key, league_code):
+
+    url = "https://api.dino.markets/v2/odds"
+
+    params = {
+        "league": league_code,
+        "markets": "moneyline_3way",
+        "limit": "3"
+    }
+
+    full_url = url + "?" + urllib.parse.urlencode(params)
+
+    request = urllib.request.Request(
+        full_url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    except urllib.error.HTTPError as error:
+        message = error.read().decode("utf-8")
+        raise Exception(f"API error {error.code}: {message}")
+
+
+def convert_european_odds(data, league_name):
+
+    rows = []
+
+    for event in data.get("events", []):
+
+        participants = {
+            p["role"]: p["name"]
+            for p in event.get("participants", [])
+        }
+
+        home = participants.get("home", "Home")
+        away = participants.get("away", "Away")
+
+        event_name = f"{league_name}: {home} vs {away}"
+
+        for book in event.get("books", []):
+
+            for market in book.get("markets", []):
+
+                if market.get("key") != "moneyline_3way":
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused"):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                for outcome in market.get("outcomes", []):
+
+                    price = outcome.get("price")
+
+                    if price is None:
+                        continue
+
+                    rows.append({
+                        "sport": "Football",
+                        "event": event_name,
+                        "market": "1X2",
+                        "selection": outcome.get("name"),
+                        "bookmaker": book.get("name"),
+                        "odds": float(price)
+                    })
+
+    return pd.DataFrame(rows, columns=REQUIRED)
+
+
+def keep_complete_three_way_markets(df):
+
+    valid_groups = []
+
+    for _, group in df.groupby(
+        ["sport", "event", "market"],
+        dropna=False
+    ):
+
+        selections = group["selection"].astype(str).str.strip()
+
+        has_draw = selections.str.lower().eq("draw").any()
+
+        if selections.nunique() == 3 and has_draw:
+            valid_groups.append(group)
+
+    if not valid_groups:
+        return pd.DataFrame(columns=REQUIRED)
+
+    return pd.concat(valid_groups, ignore_index=True)
+
+
+st.markdown("---")
+
+st.header("🌍 European Football Scanner")
+
+st.caption(
+    "La Liga • Serie A • Bundesliga • Ligue 1 • Champions League"
+)
+
+if st.button("Fetch European Football Odds", type="primary"):
+
+    api_key = st.secrets.get("DINO_API_KEY", "")
+
+    if not api_key:
+
+        st.error("Dino API key missing.")
+
+    else:
+
+        all_european_rows = []
+        errors = []
+
+        with st.spinner("Fetching European football odds..."):
+
+            for league_name, league_code in EUROPEAN_LEAGUES.items():
+
+                try:
+
+                    api_data = fetch_european_football(
+                        api_key,
+                        league_code
+                    )
+
+                    league_df = convert_european_odds(
+                        api_data,
+                        league_name
+                    )
+
+                    all_european_rows.append(league_df)
+
+                except Exception as error:
+
+                    errors.append(
+                        f"{league_name}: {error}"
+                    )
+
+        if all_european_rows:
+
+            european_df = pd.concat(
+                all_european_rows,
+                ignore_index=True
+            )
+
+        else:
+
+            european_df = pd.DataFrame(columns=REQUIRED)
+
+        if not european_df.empty:
+
+            st.success(
+                f"Retrieved {len(european_df)} bookmaker prices."
+            )
+
+            st.subheader("European Football Odds")
+
+            st.dataframe(
+                european_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            complete_df = keep_complete_three_way_markets(
+                european_df
+            )
+
+            if complete_df.empty:
+
+                st.warning(
+                    "No complete three-outcome markets were found."
+                )
+
+            else:
+
+                opportunities = scan_arbitrage(
+                    complete_df,
+                    bankroll
+                )
+
+                st.subheader("European Football Arbitrage")
+
+                if not opportunities:
+
+                    st.info(
+                        "No mathematical arbitrage detected "
+                        "in the complete markets."
+                    )
+
+                else:
+
+                    st.success(
+                        f"Found {len(opportunities)} "
+                        "potential mathematical opportunities!"
+                    )
+
+                    for i, opportunity in enumerate(
+                        opportunities,
+                        start=1
+                    ):
+
+                        st.subheader(
+                            f"{i}. {opportunity['Event']}"
+                        )
+
+                        st.metric(
+                            "Theoretical ROI",
+                            f"{opportunity['Theoretical ROI %']:.2f}%"
+                        )
+
+                        st.metric(
+                            "Theoretical profit",
+                            f"{opportunity['Theoretical profit']:.2f}"
+                        )
+
+                        st.dataframe(
+                            pd.DataFrame(opportunity["legs"]),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+
+        else:
+
+            st.warning(
+                "No European football odds were returned."
+            )
+
+        if errors:
+
+            with st.expander("League request errors"):
+
+                for error in errors:
+                    st.error(error)
+
+        st.warning(
+            "Research only. Verify all three outcomes, "
+            "market settlement rules, bookmaker eligibility "
+            "and actual price availability."
+        )
