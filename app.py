@@ -172,3 +172,196 @@ st.error(
     "For example, a football 1X2 market needs Home, Draw, and Away. Missing an outcome can create a false signal."
 )
 st.caption("Version 0.1 • No scraping, account login, geolocation bypass, or automated betting.")
+# ==========================================
+# DINOMARKETS LIVE API INTEGRATION
+# ==========================================
+
+import json
+import urllib.request
+import urllib.error
+import urllib.parse
+
+
+@st.cache_data(ttl=60)
+def fetch_dino_nba(api_key):
+    url = "https://api.dino.markets/v2/odds"
+
+    params = {
+        "league": "nba",
+        "markets": "moneyline",
+        "limit": "5"
+    }
+
+    full_url = url + "?" + urllib.parse.urlencode(params)
+
+    request = urllib.request.Request(
+        full_url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            remaining = response.headers.get("x-requests-remaining")
+            return result, remaining
+
+    except urllib.error.HTTPError as error:
+        message = error.read().decode("utf-8")
+        raise Exception(f"API error {error.code}: {message}")
+
+    except Exception as error:
+        raise Exception(f"Connection error: {error}")
+
+
+def convert_dino_odds(data):
+    rows = []
+
+    for event in data.get("events", []):
+        participants = {
+            p["role"]: p["name"]
+            for p in event.get("participants", [])
+        }
+
+        home = participants.get("home", "Home")
+        away = participants.get("away", "Away")
+
+        event_name = f"{home} vs {away}"
+
+        for book in event.get("books", []):
+            for market in book.get("markets", []):
+
+                if market.get("key") != "moneyline":
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused"):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                for outcome in market.get("outcomes", []):
+                    price = outcome.get("price")
+
+                    if price is None:
+                        continue
+
+                    rows.append({
+                        "sport": event.get("sport", "basketball"),
+                        "event": event_name,
+                        "market": "NBA Moneyline",
+                        "selection": outcome.get("name"),
+                        "bookmaker": book.get("name"),
+                        "odds": float(price)
+                    })
+
+    return pd.DataFrame(rows, columns=REQUIRED)
+
+
+st.markdown("---")
+
+st.header("🌍 Live Odds Scanner")
+
+st.caption(
+    "Powered by Dino.markets API. "
+    "Currently testing NBA moneyline markets."
+)
+
+if st.button("Fetch Live NBA Odds", type="primary"):
+
+    api_key = st.secrets.get("DINO_API_KEY", "")
+
+    if not api_key:
+        st.error("Dino API key missing. Check Streamlit Secrets.")
+
+    else:
+        with st.spinner("Fetching live NBA odds..."):
+
+            try:
+                api_data, credits_left = fetch_dino_nba(api_key)
+
+                live_df = convert_dino_odds(api_data)
+
+                if live_df.empty:
+                    st.warning(
+                        "No NBA moneyline prices are currently available."
+                    )
+
+                else:
+                    st.success(
+                        f"Retrieved {len(live_df)} bookmaker prices."
+                    )
+
+                    st.write("### Live bookmaker odds")
+
+                    st.dataframe(
+                        live_df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    if credits_left is not None:
+                        st.info(
+                            f"API credits remaining: {credits_left}"
+                        )
+
+                    live_opportunities = scan_arbitrage(
+                        live_df,
+                        bankroll
+                    )
+
+                    st.write("### Arbitrage results")
+
+                    if not live_opportunities:
+                        st.info(
+                            "No mathematical arbitrage detected "
+                            "in the retrieved NBA prices."
+                        )
+
+                    else:
+                        st.success(
+                            f"Found {len(live_opportunities)} "
+                            "potential arbitrage opportunities!"
+                        )
+
+                        for i, opportunity in enumerate(
+                            live_opportunities,
+                            start=1
+                        ):
+
+                            st.subheader(
+                                f"{i}. {opportunity['Event']}"
+                            )
+
+                            st.metric(
+                                "Theoretical ROI",
+                                f"{opportunity['Theoretical ROI %']:.2f}%"
+                            )
+
+                            st.metric(
+                                "Theoretical profit",
+                                f"{opportunity['Theoretical profit']:.2f}"
+                            )
+
+                            st.dataframe(
+                                pd.DataFrame(opportunity["legs"]),
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                    st.caption(
+                        f"Odds snapshot: {api_data.get('as_of', 'Unknown')}"
+                    )
+
+                    st.warning(
+                        "Research only. Verify market rules, price freshness, "
+                        "account eligibility and actual stake acceptance. "
+                        "A mathematical opportunity is not guaranteed profit."
+                    )
+
+            except Exception as error:
+                st.error(str(error))
