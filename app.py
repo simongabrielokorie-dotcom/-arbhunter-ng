@@ -1487,3 +1487,182 @@ if api_key:
 else:
 
     st.error("Dino API key missing.")
+# ==========================================
+# SPREAD / HANDICAP ARBITRAGE SCANNER
+# ==========================================
+
+def fetch_spread_odds(api_key, league_code):
+    params = urllib.parse.urlencode({
+        "league": league_code,
+        "markets": "spread",
+        "limit": 5
+    })
+
+    url = f"https://api.dino.markets/v2/odds?{params}"
+
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"}
+    )
+
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def convert_spread_odds(data, league_name):
+    rows = []
+
+    for event in data.get("events", []):
+        home = event.get("home") or {}
+        away = event.get("away") or {}
+
+        home_name = home.get("name", "Home")
+        away_name = away.get("name", "Away")
+
+        event_name = f"{home_name} vs {away_name}"
+
+        for book in event.get("books", []):
+            bookmaker = book.get("name", book.get("key", "Unknown"))
+
+            for market in book.get("markets", []):
+
+                if market.get("key") != "spread":
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused", False):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                line = market.get("line")
+
+                if line is None:
+                    continue
+
+                try:
+                    line_value = float(line)
+                except (TypeError, ValueError):
+                    continue
+
+                # Exclude whole-number lines because they can push.
+                if line_value.is_integer():
+                    continue
+
+                for outcome in market.get("outcomes", []):
+                    side = outcome.get("side")
+                    point = outcome.get("point")
+                    price = outcome.get("price")
+
+                    if side not in ["home", "away"]:
+                        continue
+
+                    if point is None or price is None:
+                        continue
+
+                    try:
+                        odds = float(price)
+                        point_value = float(point)
+                    except (TypeError, ValueError):
+                        continue
+
+                    if odds <= 1.0:
+                        continue
+
+                    team = home_name if side == "home" else away_name
+
+                    rows.append({
+                        "sport": league_name,
+                        "event": event_name,
+                        "market": f"Spread | Home line {line_value}",
+                        "selection": f"{side}: {team} ({point_value:+g})",
+                        "bookmaker": bookmaker,
+                        "odds": odds
+                    })
+
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "sport",
+            "event",
+            "market",
+            "selection",
+            "bookmaker",
+            "odds"
+        ]
+    )
+
+
+# ==========================================
+# SPREAD SCANNER INTERFACE
+# ==========================================
+
+st.divider()
+
+st.header("🏀 Spread / Handicap Arbitrage Scanner")
+
+st.caption(
+    "Scans full-game main handicap lines for the competition "
+    "selected in the Universal Scanner."
+)
+
+if st.button("Fetch Live Spread Odds"):
+
+    try:
+        spread_data = fetch_spread_odds(
+            api_key,
+            selected_code
+        )
+
+        spread_df = convert_spread_odds(
+            spread_data,
+            selected_name
+        )
+
+        if spread_df.empty:
+
+            st.warning(
+                "No compatible spread odds found for this competition."
+            )
+
+        else:
+
+            st.success(
+                f"Retrieved {len(spread_df)} spread prices."
+            )
+
+            st.dataframe(
+                spread_df,
+                use_container_width=True
+            )
+
+            st.subheader("Spread Arbitrage Results")
+
+            spread_results = scan_arbitrage(
+                spread_df,
+                bankroll
+            )
+
+            if spread_results:
+
+                for result in spread_results:
+                    st.write(result)
+
+            else:
+
+                st.info(
+                    "No spread arbitrage opportunities found."
+                )
+
+    except Exception as e:
+
+        st.error(f"Spread scanner error: {e}")
+
+st.caption(
+    "Only identical events and handicap lines should be compared. "
+    "Whole-number lines are excluded because they can push. "
+    "Always verify bookmaker settlement rules."
+)
