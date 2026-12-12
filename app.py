@@ -40,6 +40,9 @@ div.stButton > button[kind="primary"] { background:linear-gradient(90deg,#176de0
 
 REQUIRED = ["sport", "event", "market", "selection", "bookmaker", "odds"]
 
+# Restrict every odds request to Nigerian bookmaker feeds supported by Dino.
+NIGERIAN_BOOKS = "sportybet_ng,betway_ng,msport_ng"
+
 def api_get(path, params=None):
     key = st.secrets.get("DINO_API_KEY", "")
     if not key:
@@ -72,6 +75,7 @@ def get_odds(league_code, market_key):
     return api_get("/v2/odds", {
         "league": league_code,
         "markets": market_key,
+        "books": NIGERIAN_BOOKS,
         "limit": 5,
     })
 
