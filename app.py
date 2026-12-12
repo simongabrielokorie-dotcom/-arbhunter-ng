@@ -1,4 +1,6 @@
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -51,17 +53,26 @@ def api_get(path, params=None):
         "https://api.dino.markets" + path + query,
         headers={"Authorization": f"Bearer {key}"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-            remaining = (
-                response.headers.get("x-dino-requests-remaining")
-                or response.headers.get("x-requests-remaining")
-            )
-            return payload, remaining
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Dino API error {exc.code}: {detail}") from exc
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+                remaining = (
+                    response.headers.get("x-dino-requests-remaining")
+                    or response.headers.get("x-requests-remaining")
+                )
+                return payload, remaining
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 429 and attempt < 4:
+                retry_after = exc.headers.get("Retry-After")
+                try:
+                    wait_seconds = float(retry_after) if retry_after else min(2 ** attempt, 30)
+                except (TypeError, ValueError):
+                    wait_seconds = min(2 ** attempt, 30)
+                time.sleep(max(1, min(wait_seconds, 60)))
+                continue
+            raise RuntimeError(f"Dino API error {exc.code}: {detail}") from exc
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_api_usage():
@@ -381,29 +392,47 @@ elif page == "Search All Sports":
             progress = st.progress(0)
             status = st.empty()
             selected_competitions = candidates.head(scan_count)
-            for index, (_, league_row) in enumerate(selected_competitions.iterrows(), start=1):
-                league_code = str(league_row["league"])
-                league_name = str(league_row.get("name") or league_code)
-                sport_name = str(league_row.get("sport") or "Unknown")
-                status.write(f"Scanning {index}/{scan_count}: {sport_name} — {league_name}")
+
+            def fetch_competition(row):
+                league_code = str(row["league"])
+                league_name = str(row.get("name") or league_code)
+                sport_name = str(row.get("sport") or "Unknown")
                 try:
-                    payload, last_credits = get_odds(league_code, market_key, ",".join(selected_books))
-                    for key in requested_keys:
-                        frame = to_odds_frame(payload, sport_name, key)
-                        if not frame.empty:
-                            frame.insert(1, "competition", league_name)
-                            rows_found.append(frame)
-                            if key == "moneyline":
-                                all_opportunities.extend(find_arbs(frame, bankroll, "moneyline"))
-                            elif key == "moneyline_3way":
-                                all_opportunities.extend(find_arbs(frame, bankroll, "moneyline_3way"))
-                            elif key == "total":
-                                all_opportunities.extend(find_arbs(frame, bankroll, "total"))
-                            elif key == "spread":
-                                all_opportunities.extend(find_arbs(frame, bankroll, "spread"))
+                    payload, credits = get_odds(league_code, market_key, ",".join(selected_books))
+                    return league_name, sport_name, payload, credits, None
                 except Exception as exc:
-                    failures.append(f"{league_name}: {exc}")
-                progress.progress(index / scan_count)
+                    return league_name, sport_name, None, None, str(exc)
+
+            completed = 0
+            # Two concurrent requests improve throughput without flooding the API.
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [
+                    executor.submit(fetch_competition, row)
+                    for _, row in selected_competitions.iterrows()
+                ]
+                for future in as_completed(futures):
+                    league_name, sport_name, payload, credits, error = future.result()
+                    completed += 1
+                    status.write(f"Scanned {completed}/{scan_count}: {league_name}")
+                    if credits is not None:
+                        last_credits = credits
+                    if error:
+                        failures.append(f"{league_name}: {error}")
+                    elif payload is not None:
+                        for key in requested_keys:
+                            frame = to_odds_frame(payload, sport_name, key)
+                            if not frame.empty:
+                                frame.insert(1, "competition", league_name)
+                                rows_found.append(frame)
+                                if key == "moneyline":
+                                    all_opportunities.extend(find_arbs(frame, bankroll, "moneyline"))
+                                elif key == "moneyline_3way":
+                                    all_opportunities.extend(find_arbs(frame, bankroll, "moneyline_3way"))
+                                elif key == "total":
+                                    all_opportunities.extend(find_arbs(frame, bankroll, "total"))
+                                elif key == "spread":
+                                    all_opportunities.extend(find_arbs(frame, bankroll, "spread"))
+                    progress.progress(completed / scan_count)
 
             status.write("Search complete.")
             if rows_found:
