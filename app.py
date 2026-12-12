@@ -890,3 +890,335 @@ if api_key:
 else:
 
     st.error("Dino API key missing. Check Streamlit Secrets.")
+# ==========================================
+# UNIVERSAL MULTI-SPORT ARBITRAGE SCANNER
+# ==========================================
+
+def convert_universal_odds(data, league_name):
+
+    rows = []
+
+    for event in data.get("events", []):
+
+        participants = {
+            p["role"]: p["name"]
+            for p in event.get("participants", [])
+        }
+
+        home = participants.get("home", "Home")
+        away = participants.get("away", "Away")
+
+        event_name = (
+            f"{league_name}: {home} vs {away}"
+        )
+
+        for book in event.get("books", []):
+
+            for market in book.get("markets", []):
+
+                market_key = market.get("key")
+
+                if market_key not in [
+                    "moneyline",
+                    "moneyline_3way"
+                ]:
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused"):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                for outcome in market.get("outcomes", []):
+
+                    price = outcome.get("price")
+                    side = outcome.get("side")
+
+                    if price is None or side is None:
+                        continue
+
+                    if side not in [
+                        "home",
+                        "away",
+                        "draw"
+                    ]:
+                        continue
+
+                    rows.append({
+                        "sport": event.get("sport", "Unknown"),
+                        "event": event_name,
+                        "market": market_key,
+                        "selection": f"{side}: {outcome.get('name')}",
+                        "bookmaker": book.get("name"),
+                        "odds": float(price)
+                    })
+
+    return pd.DataFrame(rows, columns=REQUIRED)
+
+
+def validate_universal_markets(df):
+
+    valid_groups = []
+
+    for _, group in df.groupby(
+        ["sport", "event", "market"],
+        dropna=False
+    ):
+
+        sides = set(
+            group["selection"]
+            .astype(str)
+            .str.split(":")
+            .str[0]
+        )
+
+        market = group["market"].iloc[0]
+
+        if market == "moneyline":
+            expected = {"home", "away"}
+
+        elif market == "moneyline_3way":
+            expected = {"home", "away", "draw"}
+
+        else:
+            continue
+
+        if sides == expected:
+            valid_groups.append(group)
+
+    if not valid_groups:
+        return pd.DataFrame(columns=REQUIRED)
+
+    return pd.concat(
+        valid_groups,
+        ignore_index=True
+    )
+
+
+@st.cache_data(ttl=60)
+def fetch_universal_odds(api_key, league_code):
+
+    url = "https://api.dino.markets/v2/odds"
+
+    params = {
+        "league": league_code,
+        "markets": "moneyline,moneyline_3way",
+        "limit": "5"
+    }
+
+    full_url = url + "?" + urllib.parse.urlencode(params)
+
+    request = urllib.request.Request(
+        full_url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+
+        with urllib.request.urlopen(
+            request,
+            timeout=30
+        ) as response:
+
+            result = json.loads(
+                response.read().decode("utf-8")
+            )
+
+            remaining = response.headers.get(
+                "x-requests-remaining"
+            )
+
+            return result, remaining
+
+    except urllib.error.HTTPError as error:
+
+        message = error.read().decode("utf-8")
+
+        raise Exception(
+            f"API error {error.code}: {message}"
+        )
+
+
+st.markdown("---")
+
+st.header("🚀 Universal Multi-Sport Arbitrage Scanner")
+
+st.caption(
+    "Select any supported sport and competition "
+    "to retrieve live bookmaker odds."
+)
+
+api_key = st.secrets.get("DINO_API_KEY", "")
+
+if api_key:
+
+    try:
+
+        available = fetch_available_leagues(api_key)
+
+        game_leagues = available[
+            available["kind"] == "game"
+        ].copy()
+
+        sports = sorted(
+            game_leagues["sport"].unique()
+        )
+
+        selected_sport = st.selectbox(
+            "Select sport",
+            sports,
+            key="universal_sport"
+        )
+
+        sport_leagues = game_leagues[
+            game_leagues["sport"] == selected_sport
+        ]
+
+        selected_name = st.selectbox(
+            "Select competition",
+            sport_leagues["name"].tolist(),
+            key="universal_league"
+        )
+
+        selected_code = sport_leagues.loc[
+            sport_leagues["name"] == selected_name,
+            "league"
+        ].iloc[0]
+
+        st.write(
+            f"Selected competition: **{selected_name}**"
+        )
+
+        if st.button(
+            "🔍 Scan Selected Competition",
+            type="primary"
+        ):
+
+            with st.spinner(
+                f"Fetching {selected_name} odds..."
+            ):
+
+                api_data, credits_left = fetch_universal_odds(
+                    api_key,
+                    selected_code
+                )
+
+                raw_df = convert_universal_odds(
+                    api_data,
+                    selected_name
+                )
+
+                if raw_df.empty:
+
+                    st.warning(
+                        "No supported moneyline odds "
+                        "are currently available."
+                    )
+
+                else:
+
+                    st.success(
+                        f"Retrieved {len(raw_df)} bookmaker prices."
+                    )
+
+                    st.subheader("Live Bookmaker Odds")
+
+                    st.dataframe(
+                        raw_df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    complete_df = validate_universal_markets(
+                        raw_df
+                    )
+
+                    st.subheader("Arbitrage Opportunities")
+
+                    if complete_df.empty:
+
+                        st.info(
+                            "No complete moneyline markets "
+                            "were available for calculation."
+                        )
+
+                    else:
+
+                        opportunities = scan_arbitrage(
+                            complete_df,
+                            bankroll
+                        )
+
+                        if not opportunities:
+
+                            st.info(
+                                "No mathematical arbitrage "
+                                "detected in these markets."
+                            )
+
+                        else:
+
+                            st.success(
+                                f"Found {len(opportunities)} "
+                                "potential mathematical opportunities!"
+                            )
+
+                            for i, opportunity in enumerate(
+                                opportunities,
+                                start=1
+                            ):
+
+                                st.subheader(
+                                    f"{i}. {opportunity['Event']}"
+                                )
+
+                                st.metric(
+                                    "Theoretical ROI",
+                                    f"{opportunity['Theoretical ROI %']:.2f}%"
+                                )
+
+                                st.metric(
+                                    "Theoretical Profit",
+                                    f"{opportunity['Theoretical profit']:.2f}"
+                                )
+
+                                st.dataframe(
+                                    pd.DataFrame(
+                                        opportunity["legs"]
+                                    ),
+                                    use_container_width=True,
+                                    hide_index=True
+                                )
+
+                    if credits_left is not None:
+
+                        st.info(
+                            f"API credits remaining: {credits_left}"
+                        )
+
+                    st.caption(
+                        f"Odds snapshot: "
+                        f"{api_data.get('as_of', 'Unknown')}"
+                    )
+
+                    st.warning(
+                        "Research only. Verify market settlement, "
+                        "price freshness, bookmaker eligibility "
+                        "and actual stake acceptance."
+                    )
+
+    except Exception as error:
+
+        st.error(str(error))
+
+else:
+
+    st.error(
+        "Dino API key missing. Check Streamlit Secrets."
+    )
