@@ -1222,3 +1222,268 @@ else:
     st.error(
         "Dino API key missing. Check Streamlit Secrets."
     )
+# ==========================================
+# OVER/UNDER ARBITRAGE SCANNER
+# ==========================================
+
+@st.cache_data(ttl=60)
+def fetch_total_odds(api_key, league_code):
+
+    url = "https://api.dino.markets/v2/odds"
+
+    params = {
+        "league": league_code,
+        "markets": "total",
+        "limit": "5"
+    }
+
+    full_url = url + "?" + urllib.parse.urlencode(params)
+
+    request = urllib.request.Request(
+        full_url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=30
+        ) as response:
+
+            data = json.loads(
+                response.read().decode("utf-8")
+            )
+
+            return data
+
+    except urllib.error.HTTPError as error:
+
+        message = error.read().decode("utf-8")
+
+        raise Exception(
+            f"API error {error.code}: {message}"
+        )
+
+
+def convert_total_odds(data, league_name):
+
+    rows = []
+
+    for event in data.get("events", []):
+
+        home = event.get("home", {}).get(
+            "name", "Home"
+        )
+
+        away = event.get("away", {}).get(
+            "name", "Away"
+        )
+
+        event_name = f"{league_name}: {home} vs {away}"
+
+        for book in event.get("books", []):
+
+            for market in book.get("markets", []):
+
+                if market.get("key") != "total":
+                    continue
+
+                if market.get("period") != "game":
+                    continue
+
+                if market.get("paused"):
+                    continue
+
+                if not market.get("main", False):
+                    continue
+
+                line = market.get("line")
+
+                if line is None:
+                    continue
+
+                try:
+                    line_value = float(line)
+                except (TypeError, ValueError):
+                    continue
+
+                # Exclude whole-number lines because
+                # they can produce push/refund outcomes.
+                if line_value.is_integer():
+                    continue
+
+                for outcome in market.get("outcomes", []):
+
+                    side = outcome.get("side")
+                    price = outcome.get("price")
+
+                    if side not in ["over", "under"]:
+                        continue
+
+                    if price is None:
+                        continue
+
+                    rows.append({
+                        "sport": event.get("sport", "Unknown"),
+                        "event": event_name,
+                        "market": f"total_game_{line_value}",
+                        "selection": side.title(),
+                        "bookmaker": book.get("name"),
+                        "odds": float(price)
+                    })
+
+    return pd.DataFrame(rows, columns=REQUIRED)
+
+
+def validate_total_markets(df):
+
+    valid_groups = []
+
+    for _, group in df.groupby(
+        ["sport", "event", "market"],
+        dropna=False
+    ):
+
+        selections = set(group["selection"])
+
+        if selections == {"Over", "Under"}:
+            valid_groups.append(group)
+
+    if not valid_groups:
+        return pd.DataFrame(columns=REQUIRED)
+
+    return pd.concat(
+        valid_groups,
+        ignore_index=True
+    )
+
+
+st.markdown("---")
+
+st.header("📊 Over/Under Arbitrage Scanner")
+
+st.caption(
+    "Compare bookmaker prices for identical total lines."
+)
+
+if api_key:
+
+    if st.button(
+        "🔍 Scan Over/Under Markets",
+        type="primary"
+    ):
+
+        try:
+
+            with st.spinner("Fetching total odds..."):
+
+                total_data = fetch_total_odds(
+                    api_key,
+                    selected_code
+                )
+
+                total_df = convert_total_odds(
+                    total_data,
+                    selected_name
+                )
+
+            if total_df.empty:
+
+                st.warning(
+                    "No eligible half-point Over/Under "
+                    "markets are currently available."
+                )
+
+            else:
+
+                st.success(
+                    f"Retrieved {len(total_df)} total prices."
+                )
+
+                st.subheader("Available Over/Under Odds")
+
+                st.dataframe(
+                    total_df,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                valid_totals = validate_total_markets(
+                    total_df
+                )
+
+                st.subheader("Over/Under Arbitrage Opportunities")
+
+                if valid_totals.empty:
+
+                    st.info(
+                        "No complete matching Over/Under markets found."
+                    )
+
+                else:
+
+                    total_opportunities = scan_arbitrage(
+                        valid_totals,
+                        bankroll
+                    )
+
+                    if not total_opportunities:
+
+                        st.info(
+                            "No mathematical Over/Under "
+                            "arbitrage detected."
+                        )
+
+                    else:
+
+                        st.success(
+                            f"Found {len(total_opportunities)} "
+                            "potential opportunities!"
+                        )
+
+                        for i, opportunity in enumerate(
+                            total_opportunities,
+                            start=1
+                        ):
+
+                            st.subheader(
+                                f"{i}. {opportunity['Event']}"
+                            )
+
+                            st.metric(
+                                "Theoretical ROI",
+                                f"{opportunity['Theoretical ROI %']:.2f}%"
+                            )
+
+                            st.metric(
+                                "Theoretical Profit",
+                                f"{opportunity['Theoretical profit']:.2f}"
+                            )
+
+                            st.dataframe(
+                                pd.DataFrame(
+                                    opportunity["legs"]
+                                ),
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                st.caption(
+                    f"Odds snapshot: "
+                    f"{total_data.get('as_of', 'Unknown')}"
+                )
+
+                st.warning(
+                    "Research only. Prices must refer to the "
+                    "same total line and settlement period."
+                )
+
+        except Exception as error:
+
+            st.error(str(error))
+
+else:
+
+    st.error("Dino API key missing.")
