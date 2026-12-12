@@ -798,3 +798,95 @@ if st.button("Fetch European Football Odds", type="primary"):
             "market settlement rules, bookmaker eligibility "
             "and actual price availability."
         )
+# ==========================================
+# DYNAMIC LEAGUE DISCOVERY
+# ==========================================
+
+@st.cache_data(ttl=3600)
+def fetch_available_leagues(api_key):
+
+    url = "https://api.dino.markets/v2/leagues"
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        return pd.DataFrame(data.get("leagues", []))
+
+    except Exception as error:
+        raise Exception(f"League discovery error: {error}")
+
+
+st.markdown("---")
+st.header("🌍 Dynamic Sports & League Discovery")
+
+api_key = st.secrets.get("DINO_API_KEY", "")
+
+if api_key:
+
+    try:
+
+        leagues_df = fetch_available_leagues(api_key)
+
+        if not leagues_df.empty:
+
+            game_leagues = leagues_df[
+                leagues_df["kind"] == "game"
+            ].copy()
+
+            sports = sorted(game_leagues["sport"].unique())
+
+            selected_sport = st.selectbox(
+                "Choose a sport",
+                sports,
+                key="dynamic_sport"
+            )
+
+            filtered_leagues = game_leagues[
+                game_leagues["sport"] == selected_sport
+            ]
+
+            selected_league = st.selectbox(
+                "Choose a competition",
+                filtered_leagues["name"].tolist(),
+                key="dynamic_league"
+            )
+
+            selected_code = filtered_leagues.loc[
+                filtered_leagues["name"] == selected_league,
+                "league"
+            ].iloc[0]
+
+            st.success("Competition found in Dino's live league directory.")
+
+            st.write("**Selected competition:**", selected_league)
+            st.write("**API league code:**", selected_code)
+
+            with st.expander("View all available competitions"):
+
+                st.dataframe(
+                    game_leagues[
+                        ["name", "sport", "league"]
+                    ],
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            st.caption(
+                f"{len(game_leagues)} game competitions currently listed."
+            )
+
+    except Exception as error:
+
+        st.error(str(error))
+
+else:
+
+    st.error("Dino API key missing. Check Streamlit Secrets.")
