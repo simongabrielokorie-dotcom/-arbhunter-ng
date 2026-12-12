@@ -368,6 +368,15 @@ elif page == "Search All Sports":
             help="Each competition uses an odds API request. Increase this to scan more competitions, but it can use more of your free monthly credits."
         )
         st.caption(f"{len(candidates)} competitions available in this selection · {scan_count} will be scanned · approximately {scan_count} odds requests.")
+        min_roi = st.slider(
+            "Minimum arbitrage ROI to display",
+            min_value=0.0,
+            max_value=10.0,
+            value=0.5,
+            step=0.1,
+            key="all_sports_min_roi",
+            help="Filters the results after scanning. It does not change the odds requests or create guaranteed profit."
+        )
 
         try:
             usage = get_api_usage()
@@ -439,7 +448,13 @@ elif page == "Search All Sports":
                 odds_all = pd.concat(rows_found, ignore_index=True)
                 st.success(f"Received {len(odds_all)} price rows across {odds_all['competition'].nunique()} competitions and {odds_all['bookmaker'].nunique()} bookmaker feeds.")
                 st.markdown("### Arbitrage results")
-                show_opportunities(sorted(all_opportunities, key=lambda x: x["roi"], reverse=True))
+                ranked_opportunities = sorted(all_opportunities, key=lambda x: x["roi"], reverse=True)
+                display_opportunities = [item for item in ranked_opportunities if item["roi"] >= min_roi]
+                st.caption(
+                    f"{len(ranked_opportunities)} mathematical candidates detected · "
+                    f"{len(display_opportunities)} meet the {min_roi:.1f}% minimum ROI filter."
+                )
+                show_opportunities(display_opportunities)
                 with st.expander("View all returned bookmaker prices"):
                     st.dataframe(odds_all, use_container_width=True, hide_index=True)
             else:
