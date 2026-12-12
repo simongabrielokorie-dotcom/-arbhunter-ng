@@ -54,10 +54,42 @@ def api_get(path, params=None):
     try:
         with urllib.request.urlopen(req, timeout=30) as response:
             payload = json.loads(response.read().decode("utf-8"))
-            return payload, response.headers.get("x-requests-remaining")
+            remaining = (
+                response.headers.get("x-dino-requests-remaining")
+                or response.headers.get("x-requests-remaining")
+            )
+            return payload, remaining
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Dino API error {exc.code}: {detail}") from exc
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_api_usage():
+    key = st.secrets.get("DINO_API_KEY", "")
+    if not key:
+        raise RuntimeError("DINO_API_KEY is missing from Streamlit Secrets.")
+    req = urllib.request.Request(
+        "https://api.dino.markets/v1/key",
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        usage = payload.get("usage", {})
+        limit = usage.get("requests_limit")
+        used = usage.get("requests_used")
+        remaining = max(0, int(limit) - int(used)) if limit is not None and used is not None else None
+        return {
+            "plan": (payload.get("plan") or {}).get("code", "Unknown"),
+            "used": used,
+            "limit": limit,
+            "remaining": remaining,
+            "resets_at": usage.get("resets_at"),
+        }
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Dino usage check failed ({exc.code}): {detail}") from exc
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_leagues():
@@ -325,6 +357,20 @@ elif page == "Search All Sports":
             help="Each competition uses an odds API request. Increase this to scan more competitions, but it can use more of your free monthly credits."
         )
         st.caption(f"{len(candidates)} competitions available in this selection · {scan_count} will be scanned · approximately {scan_count} odds requests.")
+
+        try:
+            usage = get_api_usage()
+            if usage["remaining"] is not None:
+                st.info(
+                    f"Dino API credits: {usage['remaining']:,} remaining of "
+                    f"{usage['limit']:,} monthly · {usage['used']:,} used · "
+                    f"plan: {usage['plan']}"
+                )
+            else:
+                st.info(f"Dino API plan: {usage['plan']}. The key endpoint did not return monthly usage details.")
+        except Exception as exc:
+            st.warning(f"Could not read Dino API allowance: {exc}")
+
         if not selected_books:
             st.warning("No bookmaker feeds were returned for this coverage selection.")
         elif st.button("Search all selected sports", type="primary", key="search_all_sports"):
