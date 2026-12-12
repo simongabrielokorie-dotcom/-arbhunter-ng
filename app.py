@@ -40,7 +40,7 @@ div.stButton > button[kind="primary"] { background:linear-gradient(90deg,#176de0
 
 REQUIRED = ["sport", "event", "market", "selection", "bookmaker", "odds"]
 
-# Restrict every odds request to Nigerian bookmaker feeds supported by Dino.
+# Bookmaker feeds are selected dynamically from Dino coverage.
 
 def api_get(path, params=None):
     key = st.secrets.get("DINO_API_KEY", "")
@@ -69,11 +69,17 @@ def get_leagues():
         leagues = leagues[leagues["kind"] == "game"]
     return leagues
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_books():
+    payload, _ = api_get("/v2/books")
+    return payload.get("books", [])
+
 @st.cache_data(ttl=60, show_spinner=False)
-def get_odds(league_code, market_key):
+def get_odds(league_code, market_key, book_codes):
     return api_get("/v2/odds", {
         "league": league_code,
         "markets": market_key,
+        "books": book_codes,
         "limit": 5,
     })
 
@@ -278,6 +284,31 @@ else:
         if not sport_values:
             st.warning("The API returned no sport categories.")
         else:
+            try:
+                available_books = get_books()
+                nigeria_books = [b for b in available_books if str(b.get("key", "")).endswith("_ng") or " nigeria" in str(b.get("name", "")).lower() or str(b.get("name", "")).lower().endswith(" ng")]
+                international_books = [b for b in available_books if any(r in (b.get("regions") or []) for r in ["eu", "uk", "au", "ca", "us", "se", "fr", "fi"]) and not any(r in (b.get("regions") or []) for r in ["africa", "asia", "us_ex"])]
+                nigeria_keys = sorted({b["key"] for b in nigeria_books if b.get("key")})
+                international_keys = sorted({b["key"] for b in international_books if b.get("key")})
+                source_mode = st.selectbox(
+                    "Bookmaker coverage",
+                    ["Nigeria only", "Nigeria + international", "International only"],
+                    key=f"{page}_book_coverage",
+                    help="International means non-African/non-Asian sportsbook feeds in Dino. It does not confirm that an operator accepts Nigerian customers or is accessible from your current country."
+                )
+                if source_mode == "Nigeria only":
+                    selected_books = nigeria_keys
+                elif source_mode == "International only":
+                    selected_books = international_keys
+                else:
+                    selected_books = sorted(set(nigeria_keys + international_keys))
+                if not selected_books:
+                    st.warning("Dino did not return bookmaker codes for this coverage selection.")
+            except Exception as exc:
+                selected_books = []
+                st.error(f"Could not load bookmaker coverage: {exc}")
+            if selected_books:
+                st.caption(f"Selected {len(selected_books)} bookmaker feeds.")
             chosen_sport = st.selectbox("Sport", sport_values, key=f"{page}_sport")
             options = leagues[leagues["sport"].astype(str) == chosen_sport]
             if "name" in options and "league" in options:
@@ -286,11 +317,11 @@ else:
                 selected_name = st.selectbox("Competition", names, key=f"{page}_league")
                 selected_code = codes[names.index(selected_name)]
                 st.caption(f"Selected: {chosen_sport} / {selected_name}")
-                if st.button("Scan live odds", type="primary", key=f"{page}_scan"):
+                if st.button("Scan live odds", type="primary", key=f"{page}_scan") and selected_books:
                     with st.spinner(f"Fetching {selected_name} prices..."):
                         try:
                             market_key = titles[page][1]
-                            payload, credits_left = get_odds(selected_code, market_key)
+                            payload, credits_left = get_odds(selected_code, market_key, ",".join(selected_books))
                             all_rows = []
                             requested_keys = ["moneyline", "moneyline_3way"] if page == "Moneyline" else [market_key]
                             for key in requested_keys:
